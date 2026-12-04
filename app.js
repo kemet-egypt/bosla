@@ -174,7 +174,7 @@ function paintChat() {
     }
     m.appendChild(el('div', 'msg ' + (item.who === 'me' ? 'me' : item.who === 'sys' ? 'sys' : 'ai'), esc(item.text)));
   });
-  if (busy) m.appendChild(el('div', 'msg ai', '<span class="typing"><i></i><i></i><i></i></span>'));
+  if (busy) m.appendChild(el('div', 'msg ai', '<span class="typing"><i></i><i></i><i></i></span> <span style="font-size:13px;color:var(--mut)">بيفكر… الرد ممكن ياخد لحد دقيقة</span>'));
   const sg = $('#sugg');
   if (sg) {
     sg.innerHTML = '';
