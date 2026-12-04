@@ -1,0 +1,1 @@
+Bosla - Arabic-first AI marketing agent. Knowledge profile from the business website, task cards with credit costs, approval queue, results library, weekly reports. Run: npm start (zero dependencies, Node 20+).
