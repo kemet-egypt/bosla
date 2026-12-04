@@ -64,14 +64,42 @@ async function callGroq(messages, jsonMode, temperature, maxTokens) {
   if (!t) throw new Error('groq_empty');
   return t.trim();
 }
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+let nextSlot = 0;
+async function waitForSlot() {
+  const now = Date.now();
+  const at = Math.max(now, nextSlot);
+  nextSlot = at + 46000;
+  const delay = at - now;
+  if (delay > 0) await sleep(Math.min(delay, 75000));
+}
+const replyCache = new Map();
+function cacheKey(messages, jsonMode) { return JSON.stringify([jsonMode ? 1 : 0, messages.map(m => m.content)]); }
+
 async function callFallback(messages, jsonMode) {
+  const key = cacheKey(messages, jsonMode);
+  if (replyCache.has(key)) return replyCache.get(key);
   const prompt = messages.map(m => m.content).join('\n\n').slice(0, 6000);
-  const url = 'https://text.pollinations.ai/' + encodeURIComponent(prompt) + '?model=openai' + (jsonMode ? '&json=true' : '');
-  const r = await fetch(url);
-  if (!r.ok) throw new Error('fb_' + r.status);
-  const t = (await r.text()).trim();
-  if (!t) throw new Error('fb_empty');
-  return t;
+  const url = 'https://text.pollinations.ai/' + encodeURIComponent(prompt) + '?model=openai' + (jsonMode ? '&json=true' : '') + '&referrer=bosla-fmgg.onrender.com';
+  let lastErr = null;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    await waitForSlot();
+    try {
+      const r = await fetch(url);
+      if (r.ok) {
+        const t = (await r.text()).trim();
+        if (t) { if (replyCache.size > 300) replyCache.clear(); replyCache.set(key, t); return t; }
+        lastErr = new Error('fb_empty');
+      } else {
+        const body = await r.text();
+        const m = body.match(/[Rr]etry after (\d+)\s*s/);
+        lastErr = new Error('fb_' + r.status);
+        if (m) { const wait = Math.min(Number(m[1]) + 3, 60) * 1000; await sleep(wait); }
+        else await sleep(8000);
+      }
+    } catch (e) { lastErr = e; await sleep(5000); }
+  }
+  throw lastErr || new Error('fb_failed');
 }
 async function llm(messages, opts) {
   const o = opts || {};
