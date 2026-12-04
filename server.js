@@ -204,6 +204,7 @@ async function agentTurn(ws, text) {
   })) : [];
   ws.chat = (ws.chat || []).concat([{ who: 'me', text: text, channel: 'whatsapp' }, { who: 'ai', text: reply, channel: 'whatsapp' }]);
   if (tasks.length) { ws.tasks = (ws.tasks || []).concat(tasks); ws.chat.push({ who: 'tasks', ids: tasks.map(t => t.id), channel: 'whatsapp' }); }
+  ws.updatedAt = Date.now();
   return { reply: reply, tasks: tasks };
 }
 
