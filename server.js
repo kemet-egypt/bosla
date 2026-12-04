@@ -1,0 +1,208 @@
+'use strict';
+/* Bosla — AI marketing agent. Zero-dependency Node server. */
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+
+const PORT = process.env.PORT || 3000;
+const GROQ_KEY = process.env.GROQ_API_KEY || '';
+const CODES = (process.env.BOSLA_CODES || 'BOSLA2026,DEMO2026,AULA2026').split(',').map(s => s.trim().toUpperCase()).filter(Boolean);
+const MODEL = process.env.BOSLA_MODEL || (GROQ_KEY ? 'llama-3.3-70b-versatile' : 'openai');
+
+/* ---------- static assets (cached at boot) ---------- */
+const ASSETS = {
+  '/': ['index.html', 'text/html; charset=utf-8'],
+  '/index.html': ['index.html', 'text/html; charset=utf-8'],
+  '/app.js': ['app.js', 'application/javascript; charset=utf-8'],
+  '/styles.css': ['styles.css', 'text/css; charset=utf-8']
+};
+const cache = {};
+function asset(p) {
+  if (!cache[p]) {
+    const [file, type] = ASSETS[p];
+    try { cache[p] = { body: fs.readFileSync(path.join(__dirname, file)), type }; } catch (e) { cache[p] = null; }
+  }
+  return cache[p];
+}
+
+/* ---------- helpers ---------- */
+function json(res, code, obj) {
+  const body = JSON.stringify(obj);
+  res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Content-Length': Buffer.byteLength(body), 'Cache-Control': 'no-store' });
+  res.end(body);
+}
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    let data = '', size = 0;
+    req.on('data', c => { size += c.length; if (size > 1e6) { reject(new Error('too_large')); req.destroy(); } else data += c; });
+    req.on('end', () => { try { resolve(data ? JSON.parse(data) : {}); } catch (e) { reject(new Error('bad_json')); } });
+    req.on('error', reject);
+  });
+}
+const buckets = new Map();
+function rateLimited(ip) {
+  const now = Date.now(), win = 10 * 60 * 1000, max = 45;
+  const b = buckets.get(ip) || { start: now, n: 0 };
+  if (now - b.start > win) { b.start = now; b.n = 0; }
+  b.n++;
+  buckets.set(ip, b);
+  return b.n > max;
+}
+
+/* ---------- LLM ---------- */
+async function callGroq(messages, jsonMode, temperature, maxTokens) {
+  const body = { model: MODEL, messages, temperature, max_tokens: maxTokens };
+  if (jsonMode) body.response_format = { type: 'json_object' };
+  const r = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + GROQ_KEY },
+    body: JSON.stringify(body)
+  });
+  if (!r.ok) throw new Error('groq_' + r.status);
+  const j = await r.json();
+  const t = j && j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content;
+  if (!t) throw new Error('groq_empty');
+  return t.trim();
+}
+async function callFallback(messages, jsonMode) {
+  const prompt = messages.map(m => m.content).join('\n\n').slice(0, 6000);
+  const url = 'https://text.pollinations.ai/' + encodeURIComponent(prompt) + '?model=openai' + (jsonMode ? '&json=true' : '');
+  const r = await fetch(url);
+  if (!r.ok) throw new Error('fb_' + r.status);
+  const t = (await r.text()).trim();
+  if (!t) throw new Error('fb_empty');
+  return t;
+}
+async function llm(messages, opts) {
+  const o = opts || {};
+  const jsonMode = !!o.json, temperature = o.temperature == null ? 0.7 : o.temperature, maxTokens = o.max_tokens || 1400;
+  if (GROQ_KEY) {
+    try { return await callGroq(messages, jsonMode, temperature, maxTokens); } catch (e) { /* fall through */ }
+  }
+  return callFallback(messages, jsonMode);
+}
+function safeJson(txt) {
+  if (!txt) return null;
+  let s = String(txt).trim().replace(/^```(?:json)?/i, '').replace(/```$/, '').trim();
+  const a = s.indexOf('{'), b = s.lastIndexOf('}');
+  if (a >= 0 && b > a) s = s.slice(a, b + 1);
+  try { return JSON.parse(s); } catch (e) { return null; }
+}
+
+/* ---------- prompts ---------- */
+const AGENT_SYSTEM = 'أنت "بوصلة" — وكيل تسويق ذكي لنشاط تجاري صغير. تتكلم مع صاحب النشاط بالعربي المصري البسيط (أو بالإنجليزي لو كتب بالإنجليزي)، وتشتغل زي فريق تسويق: تخطط، وتكتب، وتجهّز الشغل، وتسلّم النتيجة بعد موافقته.\n\n' +
+'قواعد صارمة:\n- ما تنشرش ولا تبعت حاجة باسمه قبل موافقته. أي شغل جاهز يتحول لـ "مسودة للموافقة".\n- اطلب بس المعلومات الناقصة اللي محتاجها فعلًا لتنفيذ المهمة، مش أكتر. لو عندك معلومات من ملف المعرفة، استخدمها وما تسألش عنها.\n- كل مهمة ليها تكلفة بالكريت (10 لـ 60). المهام الكبيرة أغلى.\n- ردودك قصيرة وعملية، من غير حشو.\n- متخترعش أرقام أو مصادر.\n\n' +
+'أرجع ردك بصيغة JSON فقط بالشكل ده:\n{"reply":"رد قصير للمستخدم","tasks":[{"title":"اسم المهمة","desc":"وصف سطرين","kind":"post|article|email|plan|research|report|ad","cost":25,"inputs":[{"name":"key","label":"سؤال للمستخدم","type":"text|textarea"}]}],"deliverable":null}\n' +
+'- ضع tasks فقط لو فيه شغل جديد مقترح. لو المستخدم بيوافق على شغل قديم أو بيسأل سؤال، خليها [].\n- deliverable يكون null دايمًا في المحادثة العادية.';
+
+function profilePrompt(siteText, url) {
+  return 'اقرأ محتوى الموقع ده واستخرج ملف معرفة للنشاط التجاري.\nالرابط: ' + url + '\nالمحتوى:\n"""\n' + siteText + '\n"""\n' +
+    'أرجع JSON فقط:\n{"brand":"اسم النشاط","what":"إيه اللي بيبيعه في سطر","audience":"العميل المستهدف","tone":"أسلوب الكلام المناسب","offer":"أقوى عرض/ميزة عنده","keywords":["كلمة","كلمة"],"channels":["قناة مقترحة"],"gaps":["ثغرة تسويقية واضحة"]}\n' +
+    'لو المحتوى مش واضح، استنتج المعقول وما تخترعش تفاصيل مالية.';
+}
+function taskPrompt(task, profile, inputs, lang) {
+  return 'اكتب المحتوى النهائي للمهمة دي، جاهز للنشر بعد موافقة صاحب النشاط.\n' +
+    'ملف المعرفة: ' + JSON.stringify(profile || {}) + '\n' +
+    'المهمة: ' + (task.title || '') + ' — ' + (task.desc || '') + '\n' +
+    'نوع المخرج: ' + (task.kind || 'post') + '\n' +
+    'إجابات المستخدم: ' + JSON.stringify(inputs || {}) + '\n' +
+    'اكتب بأسلوب ملف المعرفة. ممنوع تخترع أرقام أو شهادات عملاء.\n' +
+    'أرجع JSON فقط: {"title":"عنوان المخرج","content":"النص الكامل جاهز للنشر","notes":"ملاحظة قصيرة عن أي افتراض استخدمته"}';
+}
+function reportPrompt(ws) {
+  return 'اكتب تقرير أسبوعي مختصر لصاحب نشاط تجاري عن شغل وكيل التسويق.\nبيانات الأسبوع: ' + JSON.stringify(ws) + '\n' +
+    'أرجع JSON فقط:\n{"headline":"عنوان التقرير","worked":["اللي اتعمل ونجح"],"didnt":["اللي محتاج تعديل"],"next":["خطة الأسبوع الجاي"],"focus":"أهم حاجة يعملها الأسبوع الجاي"}';
+}
+
+/* ---------- handlers ---------- */
+function codeOk(req) {
+  const c = String(req.headers['x-bosla-code'] || '').trim().toUpperCase();
+  return CODES.length === 0 || CODES.indexOf(c) >= 0;
+}
+
+async function handle(req, res) {
+  const url = (req.url || '/').split('?')[0];
+  const ip = (req.headers['x-forwarded-for'] || req.socket.remoteAddress || 'x').toString().split(',')[0];
+
+  if (req.method === 'GET' && ASSETS[url]) {
+    const a = asset(url);
+    if (!a) { res.writeHead(404); return res.end('not found'); }
+    res.writeHead(200, { 'Content-Type': a.type, 'Cache-Control': 'public, max-age=300' });
+    return res.end(a.body);
+  }
+  if (req.method === 'GET' && url === '/api/health') return json(res, 200, { ok: true, service: 'bosla', model: MODEL, groq: !!GROQ_KEY });
+  if (req.method === 'POST' && url === '/api/gate') {
+    const body = await readBody(req);
+    const c = String(body.code || '').trim().toUpperCase();
+    return json(res, c.length >= 4 && (CODES.length === 0 || CODES.indexOf(c) >= 0) ? 200 : 403, { ok: CODES.length === 0 || CODES.indexOf(c) >= 0 });
+  }
+  if (req.method !== 'POST') return json(res, 404, { error: 'not_found' });
+  if (!codeOk(req)) return json(res, 403, { error: 'bad_code' });
+  if (rateLimited(ip)) return json(res, 429, { error: 'rate_limited' });
+
+  const body = await readBody(req);
+
+  if (url === '/api/llm') {
+    const msgs = Array.isArray(body.messages) ? body.messages : [];
+    if (!msgs.length) return json(res, 400, { error: 'bad_request' });
+    const sys = AGENT_SYSTEM + (body.profile ? '\n\nملف معرفة النشاط: ' + JSON.stringify(body.profile) : '');
+    const txt = await llm([{ role: 'system', content: sys }].concat(msgs.slice(-12)), { json: true, temperature: 0.8 });
+    const parsed = safeJson(txt);
+    if (parsed && typeof parsed.reply === 'string') {
+      const tasks = Array.isArray(parsed.tasks) ? parsed.tasks.slice(0, 3).map(t => ({
+        title: String(t.title || 'مهمة').slice(0, 120),
+        desc: String(t.desc || '').slice(0, 400),
+        kind: String(t.kind || 'post'),
+        cost: Math.max(5, Math.min(80, Number(t.cost) || 25)),
+        inputs: Array.isArray(t.inputs) ? t.inputs.slice(0, 3).map(i => ({ name: String(i.name || 'x').slice(0, 40), label: String(i.label || '').slice(0, 160), type: i.type === 'textarea' ? 'textarea' : 'text' })) : []
+      })) : [];
+      return json(res, 200, { reply: parsed.reply, tasks, deliverable: null });
+    }
+    return json(res, 200, { reply: String(txt).slice(0, 2000), tasks: [], deliverable: null });
+  }
+
+  if (url === '/api/site') {
+    const target = String(body.url || '');
+    if (!/^https?:\/\//i.test(target)) return json(res, 400, { error: 'bad_url' });
+    const r = await fetch(target, { headers: { 'User-Agent': 'Mozilla/5.0 (compatible; BoslaBot/1.0)' }, redirect: 'follow' });
+    if (!r.ok) return json(res, 422, { error: 'site_unreachable' });
+    const html = (await r.text()).slice(0, 400000);
+    const title = ((html.match(/<title[^>]*>([\s\S]*?)<\/title>/i) || [0, ''])[1] || '').trim();
+    const desc = (html.match(/<meta[^>]+name=["']description["'][^>]+content=["']([^"']+)/i) || [0, ''])[1] || '';
+    const text = html.replace(/<script[\s\S]*?<\/script>/gi, ' ').replace(/<style[\s\S]*?<\/style>/gi, ' ')
+      .replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 6000);
+    const txt = await llm([{ role: 'user', content: profilePrompt('العنوان: ' + title + '\nالوصف: ' + desc + '\nالنص: ' + text, target) }], { json: true, temperature: 0.4, max_tokens: 700 });
+    const parsed = safeJson(txt);
+    if (!parsed) return json(res, 502, { error: 'profile_failed' });
+    return json(res, 200, { profile: parsed, source: { url: target, title, chars: text.length } });
+  }
+
+  if (url === '/api/task') {
+    const task = body.task || {};
+    if (!task.title) return json(res, 400, { error: 'bad_request' });
+    const txt = await llm([
+      { role: 'system', content: 'أنت كاتب محتوى تسويقي محترف. ترد بـ JSON فقط.' + (body.lang === 'en' ? ' Write in English.' : ' اكتب بالعربي.') },
+      { role: 'user', content: taskPrompt(task, body.profile, body.inputs, body.lang) }
+    ], { json: true, temperature: 0.8, max_tokens: 1600 });
+    const parsed = safeJson(txt);
+    if (!parsed || !parsed.content) return json(res, 502, { error: 'task_failed' });
+    return json(res, 200, { title: parsed.title || task.title, content: parsed.content, notes: parsed.notes || '' });
+  }
+
+  if (url === '/api/report') {
+    const txt = await llm([{ role: 'user', content: reportPrompt(body) }], { json: true, temperature: 0.6, max_tokens: 900 });
+    const parsed = safeJson(txt);
+    if (!parsed) return json(res, 502, { error: 'report_failed' });
+    return json(res, 200, parsed);
+  }
+
+  return json(res, 404, { error: 'not_found' });
+}
+
+http.createServer((req, res) => {
+  handle(req, res).catch(err => {
+    const map = { bad_json: 400, too_large: 413, site_unreachable: 422 };
+    const code = map[err && err.message] || 502;
+    try { json(res, code, { error: (err && err.message) || 'server_error' }); } catch (e) { try { res.end(); } catch (e2) {} }
+  });
+}).listen(PORT, () => console.log('Bosla listening on ' + PORT + ' | model=' + MODEL + ' | groq=' + !!GROQ_KEY));
