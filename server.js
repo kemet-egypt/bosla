@@ -11,6 +11,8 @@ const SUPA_KEY = process.env.SUPABASE_KEY || '';
 const WA_TOKEN = process.env.WHATSAPP_TOKEN || '';
 const WA_PHONE_ID = process.env.WHATSAPP_PHONE_ID || '';
 const WA_VERIFY = process.env.WHATSAPP_VERIFY_TOKEN || 'bosla-verify-2026';
+const WA_APP_SECRET = process.env.WHATSAPP_APP_SECRET || '';
+const crypto = require('crypto');
 const STORE_ON = !!(SUPA_URL && SUPA_KEY);
 const CODES = (process.env.BOSLA_CODES || 'BOSLA2026,DEMO2026,AULA2026').split(',').map(s => s.trim().toUpperCase()).filter(Boolean);
 const MODEL = process.env.BOSLA_MODEL || (GROQ_KEY ? 'llama-3.3-70b-versatile' : 'openai');
@@ -80,10 +82,10 @@ async function waitForSlot() {
   if (delay > 0) await sleep(Math.min(delay, 75000));
 }
 const replyCache = new Map();
-function cacheKey(messages, jsonMode) { return JSON.stringify([jsonMode ? 1 : 0, messages.map(m => m.content)]); }
+function cacheKey(messages, jsonMode, ns) { return JSON.stringify([ns || '', jsonMode ? 1 : 0, messages.map(m => m.content)]); }
 
-async function callFallback(messages, jsonMode) {
-  const key = cacheKey(messages, jsonMode);
+async function callFallback(messages, jsonMode, ns) {
+  const key = cacheKey(messages, jsonMode, ns);
   if (replyCache.has(key)) return replyCache.get(key);
   const prompt = messages.map(m => m.content).join('\n\n').slice(0, 6000);
   const url = 'https://text.pollinations.ai/' + encodeURIComponent(prompt) + '?model=openai' + (jsonMode ? '&json=true' : '') + '&referrer=bosla-fmgg.onrender.com';
@@ -113,7 +115,7 @@ async function llm(messages, opts) {
   if (GROQ_KEY) {
     try { return await callGroq(messages, jsonMode, temperature, maxTokens); } catch (e) { /* fall through */ }
   }
-  return callFallback(messages, jsonMode);
+  return callFallback(messages, jsonMode, o.ns);
 }
 function safeJson(txt) {
   if (!txt) return null;
@@ -169,6 +171,21 @@ async function storePut(wsId, data) {
   if (!r.ok) throw new Error('store_put_' + r.status + '_' + (await r.text()).slice(0, 120));
   return true;
 }
+function randHex(n) { return crypto.randomBytes(n).toString('hex'); }
+function readRaw(req) {
+  return new Promise((resolve, reject) => {
+    let d = '', size = 0;
+    req.on('data', c => { size += c.length; if (size > 1e6) { reject(new Error('too_large')); req.destroy(); } else d += c; });
+    req.on('end', () => resolve(d));
+    req.on('error', reject);
+  });
+}
+async function storeFindByJson(key, val) {
+  const r = await fetch(SUPA_URL + '/rest/v1/workspaces?select=id,data&data->>' + key + '=eq.' + encodeURIComponent(val), { headers: storeHeaders() });
+  if (!r.ok) throw new Error('store_find_' + r.status);
+  const rows = await r.json();
+  return rows && rows[0] ? rows[0] : null;
+}
 function emptyWs(wsId) {
   return { id: wsId, credits: 500, spent: 0, profile: null, chat: [], tasks: [], deliverables: [], reports: [], onboarded: false, updatedAt: Date.now() };
 }
@@ -189,7 +206,7 @@ async function agentTurn(ws, text) {
   const history = (ws.chat || []).filter(c => c.who === 'me' || c.who === 'ai').slice(-10).map(c => ({ role: c.who === 'me' ? 'user' : 'assistant', content: c.text }));
   history.push({ role: 'user', content: text });
   const sys = AGENT_SYSTEM + (ws.profile ? '\n\nملف معرفة النشاط: ' + JSON.stringify(ws.profile) : '');
-  const raw = await llm([{ role: 'system', content: sys }].concat(history), { json: true, temperature: 0.8 });
+  const raw = await llm([{ role: 'system', content: sys }].concat(history), { json: true, temperature: 0.8, ns: ws.id });
   const parsed = safeJson(raw);
   const reply = parsed && typeof parsed.reply === 'string' ? parsed.reply : String(raw).slice(0, 1500);
   const tasks = parsed && Array.isArray(parsed.tasks) ? parsed.tasks.slice(0, 3).map(t => ({
@@ -238,16 +255,46 @@ async function handle(req, res) {
     if (!STORE_ON) return json(res, 503, { error: 'store_off' });
     const q = new URL(req.url, 'http://x').searchParams;
     const id = String(q.get('id') || '').trim();
-    if (!id) return json(res, 400, { error: 'bad_id' });
+    const tok = String(req.headers['x-bosla-token'] || q.get('token') || '').trim();
+    if (!id || !tok) return json(res, 400, { error: 'bad_request' });
     const row = await storeGet(id);
-    return json(res, 200, { workspace: row ? row.data : null });
+    if (!row || !row.data || !row.data.token || row.data.token !== tok) return json(res, 403, { error: 'forbidden' });
+    return json(res, 200, { workspace: row.data });
+  }
+  if (req.method === 'POST' && url === '/api/ws/new') {
+    if (!STORE_ON) return json(res, 503, { error: 'store_off' });
+    const b = await readBody(req);
+    const code = String(b.code || '').trim().toUpperCase();
+    if (code.length < 4 || (CODES.length && CODES.indexOf(code) < 0)) return json(res, 403, { error: 'bad_code' });
+    const id = 'w_' + randHex(8);
+    const ws = emptyWs(id);
+    ws.code = code; ws.token = randHex(24);
+    await storePut(id, ws);
+    return json(res, 200, { id: id, token: ws.token, workspace: ws });
+  }
+  if (req.method === 'POST' && url === '/api/link/start') {
+    if (!STORE_ON) return json(res, 503, { error: 'store_off' });
+    const b = await readBody(req);
+    const id = String(b.id || '').trim();
+    const tok = String(req.headers['x-bosla-token'] || b.token || '').trim();
+    if (!id || !tok) return json(res, 400, { error: 'bad_request' });
+    const row = await storeGet(id);
+    if (!row || !row.data || !row.data.token || row.data.token !== tok) return json(res, 403, { error: 'forbidden' });
+    const code = String(Math.floor(100000 + Math.random() * 900000));
+    const ws = row.data; ws.linkCode = code; ws.linkExpires = Date.now() + 10 * 60 * 1000;
+    await storePut(id, ws);
+    return json(res, 200, { code: code, expiresInMinutes: 10 });
   }
   if (req.method === 'POST' && url === '/api/workspace') {
     if (!STORE_ON) return json(res, 503, { error: 'store_off' });
     const b = await readBody(req);
     const id = String(b.id || '').trim();
-    if (!id || !b.workspace) return json(res, 400, { error: 'bad_request' });
-    await storePut(id, b.workspace);
+    const tok = String(req.headers['x-bosla-token'] || b.token || '').trim();
+    if (!id || !b.workspace || !tok) return json(res, 400, { error: 'bad_request' });
+    const row = await storeGet(id);
+    if (!row || !row.data || !row.data.token || row.data.token !== tok) return json(res, 403, { error: 'forbidden' });
+    const ws = b.workspace; ws.id = id; ws.token = row.data.token;
+    await storePut(id, ws);
     return json(res, 200, { ok: true });
   }
 
@@ -257,7 +304,14 @@ async function handle(req, res) {
     return json(res, c.length >= 4 && (CODES.length === 0 || CODES.indexOf(c) >= 0) ? 200 : 403, { ok: CODES.length === 0 || CODES.indexOf(c) >= 0 });
   }
   if (req.method === 'POST' && url === '/webhook/whatsapp') {
-    const payload = await readBody(req);
+    const raw = await readRaw(req);
+    if (!WA_APP_SECRET) return json(res, 503, { error: 'no_app_secret' });
+    const sig = String(req.headers['x-hub-signature-256'] || '');
+    const want = 'sha256=' + crypto.createHmac('sha256', WA_APP_SECRET).update(raw).digest('hex');
+    const okSig = sig.length === want.length && crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(want));
+    if (!okSig) return json(res, 401, { error: 'bad_signature' });
+    let payload = {};
+    try { payload = JSON.parse(raw || '{}'); } catch (e) { return json(res, 400, { error: 'bad_json' }); }
     json(res, 200, { received: true });
     try {
       const val = payload && payload.entry && payload.entry[0] && payload.entry[0].changes && payload.entry[0].changes[0] && payload.entry[0].changes[0].value;
@@ -265,11 +319,24 @@ async function handle(req, res) {
       if (!msg || !msg.from) return;
       const from = String(msg.from);
       const text = (msg.text && msg.text.body) || '';
+      const mLink = /^\s*(?:LINK|ربط)\s*(\d{6})\s*$/i.exec(text || '');
+      if (mLink) {
+        const found = await storeFindByJson('linkCode', mLink[1]);
+        if (!found) { await waSend(from, 'الكود مش صح. خُده من إعدادات الموقع تاني.'); return; }
+        const ws = found.data;
+        if (!ws.linkExpires || ws.linkExpires < Date.now()) { await waSend(from, 'الكود انتهت صلاحيته. اعمل كود جديد من إعدادات الموقع.'); return; }
+        ws.phone = from; delete ws.linkCode; delete ws.linkExpires; ws.updatedAt = Date.now();
+        await storePut(found.id, ws);
+        await waSend(from, 'تم الربط ✓ الرسايل من الرقم ده بقت على نفس مساحة العمل بتاعتك.');
+        return;
+      }
       if (!text) { await waSend(from, 'مستقبلش غير الرسايل النصية دلوقتي.'); return; }
       if (!STORE_ON) { await waSend(from, 'المخزن مش متظبط على السيرفر لسه.'); return; }
-      const wsId = 'wa:' + from;
-      const row = await storeGet(wsId);
+      const linked = await storeFindByJson('phone', from);
+      const wsId = linked ? linked.id : ('wa:' + from);
+      const row = linked || await storeGet(wsId);
       const ws = row ? row.data : emptyWs(wsId);
+      if (!ws.token) ws.token = randHex(24);
       const out = await agentTurn(ws, text);
       await storePut(wsId, ws);
       await waSend(from, out.reply);
