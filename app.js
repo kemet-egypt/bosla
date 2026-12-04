@@ -24,28 +24,37 @@ async function storeEnabled() {
   return STORE_ON;
 }
 function pushStore() {
-  if (!S || !S.ws || !S.ws.code) return;
+  if (!S || !S.ws || !S.ws.id || !S.ws.token) return;
   clearTimeout(pushT);
   pushT = setTimeout(async () => {
     if (!(await storeEnabled())) return;
     try {
-      await fetch('/api/workspace', { method: 'POST', headers: hdr(), body: JSON.stringify({ id: S.ws.code, workspace: S }) });
+      await fetch('/api/workspace', { method: 'POST', headers: hdr(), body: JSON.stringify({ id: S.ws.id, token: S.ws.token, workspace: S }) });
     } catch (e) {}
   }, 1200);
 }
-async function loadStore(code) {
+async function loadStore() {
   if (!(await storeEnabled())) return null;
+  if (!S || !S.ws || !S.ws.id || !S.ws.token) return null;
   try {
-    const r = await fetch('/api/workspace?id=' + encodeURIComponent(code), { headers: hdr() });
+    const r = await fetch('/api/workspace?id=' + encodeURIComponent(S.ws.id) + '&token=' + encodeURIComponent(S.ws.token), { headers: hdr() });
     if (!r.ok) return null;
     const j = await r.json();
     return j.workspace || null;
   } catch (e) { return null; }
 }
+async function createStore(code) {
+  if (!(await storeEnabled())) return null;
+  try {
+    const r = await fetch('/api/ws/new', { method: 'POST', headers: hdr(), body: JSON.stringify({ code: code }) });
+    if (!r.ok) return null;
+    return await r.json();
+  } catch (e) { return null; }
+}
 function saveAndSync() { save(); pushStore(); }
 function freshState(code) {
   return {
-    ws: { code, name: '', business: '', url: '', createdAt: Date.now() },
+    ws: { code, name: '', business: '', url: '', createdAt: Date.now(), id: null, token: null },
     credits: FREE_CREDITS, spent: 0,
     profile: null,
     chat: [], tasks: [], deliverables: [], reports: [],
@@ -111,10 +120,17 @@ function renderLanding() {
       if (r.status === 403) return toast('الكود مش صح. اسأل عن كود دعوة شغال.');
       if (!r.ok) return toast('السيرفر مش متاح دلوقتي، جرّب تاني');
     } catch (err) { return toast('مش قادر أوصل للسيرفر'); }
-    const existing = await loadStore(code);
-    S = existing ? Object.assign(freshState(code), existing, { ws: Object.assign(freshState(code).ws, existing.ws || {}, { code: code }) }) : freshState(code);
+    const existing = await loadStore();
+    if (existing) {
+      const base = freshState(code);
+      S = Object.assign(base, existing, { ws: Object.assign(base.ws, existing.ws || {}, { code: existing.ws && existing.ws.code ? existing.ws.code : code }) });
+      save(); render(); return;
+    }
+    const made = await createStore(code);
+    if (!made) { toast('مش قادر أفتح مساحة عمل جديدة دلوقتي'); return; }
+    S = freshState(code);
+    S.ws = Object.assign(S.ws, made.workspace || {}, { code: code, id: made.id, token: made.token });
     save();
-    pushStore();
     render();
   });
 }
@@ -475,10 +491,23 @@ function viewSettings() {
     '<button class="btn sm ghost" id="exp">صدّر نسخة JSON</button>' +
     '<label class="btn sm ghost" style="cursor:pointer">استورد نسخة<input id="imp" type="file" accept="application/json" hidden></label>' +
     '<button class="btn sm danger" id="reset">امسح مساحة العمل</button></div></div>' +
+    '<div class="card"><h3>ربط واتساب</h3>' +
+    '<p style="color:var(--mut);font-size:14px;margin:6px 0 10px">' + (S.ws.phone ? ('متربط بالرقم ' + esc(S.ws.phone) + ' ✓') : 'اربط رقمك عشان تكمل نفس مساحة العمل من واتساب.') + '</p>' +
+    '<button class="btn sm ghost" id="walink">' + (S.ws.phone ? 'كود ربط جديد' : 'اعمل كود ربط') + '</button>' +
+    '<div id="wacode" style="margin-top:10px;font-size:15px"></div></div>' +
     '<div class="card"><h3>اللي لسه مش متوصل</h3><ul style="color:var(--mut);font-size:14px;margin:8px 0 0">' +
     '<li>ربط حسابات LinkedIn / Facebook / Instagram للنشر التلقائي بعد الموافقة.</li>' +
     '<li>إرسال الإيميل من Gmail أو Outlook.</li>' +
     '<li>حساب سحابي: البيانات حاليًا في المتصفح ده بس.</li></ul></div>';
+  const wa = $('#walink');
+  if (wa) wa.addEventListener('click', async () => {
+    try {
+      const r = await fetch('/api/link/start', { method: 'POST', headers: hdr(), body: JSON.stringify({ id: S.ws.id, token: S.ws.token }) });
+      if (!r.ok) return toast('مش قادر أعمل كود ربط دلوقتي');
+      const j = await r.json();
+      $('#wacode').innerHTML = 'ابعت من واتساب على رقم بوصلة الرسالة دي:<br><b style="font-size:20px;letter-spacing:2px">LINK ' + esc(j.code) + '</b><br><span style="color:var(--mut);font-size:13px">الكود صالح 10 دقايق.</span>';
+    } catch (e) { toast('مش قادر أعمل كود ربط دلوقتي'); }
+  });
   $('#exp').addEventListener('click', () => {
     const blob = new Blob([JSON.stringify(S, null, 2)], { type: 'application/json' });
     const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'bosla-workspace.json'; a.click(); URL.revokeObjectURL(a.href);
@@ -556,7 +585,7 @@ function render() {
 
 (async function boot() {
   if (S && S.ws && S.ws.code) {
-    const remote = await loadStore(S.ws.code);
+    const remote = await loadStore();
     if (remote && (remote.updatedAt || 0) >= (S.updatedAt || 0)) {
       const base = freshState(S.ws.code);
       S = Object.assign(base, remote, { ws: Object.assign(base.ws, remote.ws || {}, { code: S.ws.code }) });
