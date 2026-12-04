@@ -6,6 +6,12 @@ const path = require('path');
 
 const PORT = process.env.PORT || 3000;
 const GROQ_KEY = process.env.GROQ_API_KEY || '';
+const SUPA_URL = (process.env.SUPABASE_URL || '').replace(/\/$/, '');
+const SUPA_KEY = process.env.SUPABASE_KEY || '';
+const WA_TOKEN = process.env.WHATSAPP_TOKEN || '';
+const WA_PHONE_ID = process.env.WHATSAPP_PHONE_ID || '';
+const WA_VERIFY = process.env.WHATSAPP_VERIFY_TOKEN || 'bosla-verify-2026';
+const STORE_ON = !!(SUPA_URL && SUPA_KEY);
 const CODES = (process.env.BOSLA_CODES || 'BOSLA2026,DEMO2026,AULA2026').split(',').map(s => s.trim().toUpperCase()).filter(Boolean);
 const MODEL = process.env.BOSLA_MODEL || (GROQ_KEY ? 'llama-3.3-70b-versatile' : 'openai');
 
@@ -142,6 +148,65 @@ function reportPrompt(ws) {
     'أرجع JSON فقط:\n{"headline":"عنوان التقرير","worked":["اللي اتعمل ونجح"],"didnt":["اللي محتاج تعديل"],"next":["خطة الأسبوع الجاي"],"focus":"أهم حاجة يعملها الأسبوع الجاي"}';
 }
 
+
+/* ---------- workspace store (Supabase REST) ---------- */
+function storeHeaders(extra) {
+  return Object.assign({ apikey: SUPA_KEY, Authorization: 'Bearer ' + SUPA_KEY, 'Content-Type': 'application/json' }, extra || {});
+}
+async function storeGet(wsId) {
+  const r = await fetch(SUPA_URL + '/rest/v1/workspaces?id=eq.' + encodeURIComponent(wsId) + '&select=id,data,updated_at', { headers: storeHeaders() });
+  if (!r.ok) throw new Error('store_get_' + r.status);
+  const rows = await r.json();
+  return rows && rows[0] ? rows[0] : null;
+}
+async function storePut(wsId, data) {
+  const body = JSON.stringify([{ id: wsId, data: data, updated_at: new Date().toISOString() }]);
+  const r = await fetch(SUPA_URL + '/rest/v1/workspaces?on_conflict=id', {
+    method: 'POST',
+    headers: storeHeaders({ Prefer: 'resolution=merge-duplicates,return=minimal' }),
+    body: body
+  });
+  if (!r.ok) throw new Error('store_put_' + r.status + '_' + (await r.text()).slice(0, 120));
+  return true;
+}
+function emptyWs(wsId) {
+  return { id: wsId, credits: 500, spent: 0, profile: null, chat: [], tasks: [], deliverables: [], reports: [], onboarded: false, updatedAt: Date.now() };
+}
+
+/* ---------- WhatsApp Cloud API ---------- */
+async function waSend(to, body) {
+  if (!WA_TOKEN || !WA_PHONE_ID) return false;
+  const r = await fetch('https://graph.facebook.com/v21.0/' + WA_PHONE_ID + '/messages', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + WA_TOKEN },
+    body: JSON.stringify({ messaging_product: 'whatsapp', to: to, type: 'text', text: { body: body.slice(0, 4000) } })
+  });
+  return r.ok;
+}
+
+/* ---------- agent turn shared by web + WhatsApp ---------- */
+async function agentTurn(ws, text) {
+  const history = (ws.chat || []).filter(c => c.who === 'me' || c.who === 'ai').slice(-10).map(c => ({ role: c.who === 'me' ? 'user' : 'assistant', content: c.text }));
+  history.push({ role: 'user', content: text });
+  const sys = AGENT_SYSTEM + (ws.profile ? '\n\nملف معرفة النشاط: ' + JSON.stringify(ws.profile) : '');
+  const raw = await llm([{ role: 'system', content: sys }].concat(history), { json: true, temperature: 0.8 });
+  const parsed = safeJson(raw);
+  const reply = parsed && typeof parsed.reply === 'string' ? parsed.reply : String(raw).slice(0, 1500);
+  const tasks = parsed && Array.isArray(parsed.tasks) ? parsed.tasks.slice(0, 3).map(t => ({
+    id: Math.random().toString(36).slice(2, 9),
+    title: String(t.title || 'مهمة').slice(0, 120),
+    desc: String(t.desc || '').slice(0, 400),
+    kind: String(t.kind || 'post'),
+    cost: Math.max(5, Math.min(80, Number(t.cost) || 25)),
+    inputs: Array.isArray(t.inputs) ? t.inputs.slice(0, 3).map(i => ({ name: String(i.name || 'x').slice(0, 40), label: String(i.label || '').slice(0, 160), type: i.type === 'textarea' ? 'textarea' : 'text' })) : [],
+    status: 'proposed',
+    createdAt: Date.now()
+  })) : [];
+  ws.chat = (ws.chat || []).concat([{ who: 'me', text: text, channel: 'whatsapp' }, { who: 'ai', text: reply, channel: 'whatsapp' }]);
+  if (tasks.length) { ws.tasks = (ws.tasks || []).concat(tasks); ws.chat.push({ who: 'tasks', ids: tasks.map(t => t.id), channel: 'whatsapp' }); }
+  return { reply: reply, tasks: tasks };
+}
+
 /* ---------- handlers ---------- */
 function codeOk(req) {
   const c = String(req.headers['x-bosla-code'] || '').trim().toUpperCase();
@@ -159,10 +224,56 @@ async function handle(req, res) {
     return res.end(a.body);
   }
   if (req.method === 'GET' && url === '/api/health') return json(res, 200, { ok: true, service: 'bosla', model: MODEL, groq: !!GROQ_KEY });
+  if (req.method === 'GET' && url === '/api/store/status') return json(res, 200, { enabled: STORE_ON, whatsapp: !!(WA_TOKEN && WA_PHONE_ID) });
+  if (req.method === 'GET' && url === '/webhook/whatsapp') {
+    const q = new URL(req.url, 'http://x').searchParams;
+    if (q.get('hub.mode') === 'subscribe' && q.get('hub.verify_token') === WA_VERIFY) {
+      res.writeHead(200, { 'Content-Type': 'text/plain' });
+      return res.end(q.get('hub.challenge') || '');
+    }
+    res.writeHead(403); return res.end('forbidden');
+  }
+  if (req.method === 'GET' && url === '/api/workspace') {
+    if (!STORE_ON) return json(res, 503, { error: 'store_off' });
+    const q = new URL(req.url, 'http://x').searchParams;
+    const id = String(q.get('id') || '').trim();
+    if (!id) return json(res, 400, { error: 'bad_id' });
+    const row = await storeGet(id);
+    return json(res, 200, { workspace: row ? row.data : null });
+  }
+  if (req.method === 'POST' && url === '/api/workspace') {
+    if (!STORE_ON) return json(res, 503, { error: 'store_off' });
+    const b = await readBody(req);
+    const id = String(b.id || '').trim();
+    if (!id || !b.workspace) return json(res, 400, { error: 'bad_request' });
+    await storePut(id, b.workspace);
+    return json(res, 200, { ok: true });
+  }
+
   if (req.method === 'POST' && url === '/api/gate') {
     const body = await readBody(req);
     const c = String(body.code || '').trim().toUpperCase();
     return json(res, c.length >= 4 && (CODES.length === 0 || CODES.indexOf(c) >= 0) ? 200 : 403, { ok: CODES.length === 0 || CODES.indexOf(c) >= 0 });
+  }
+  if (req.method === 'POST' && url === '/webhook/whatsapp') {
+    const payload = await readBody(req);
+    json(res, 200, { received: true });
+    try {
+      const val = payload && payload.entry && payload.entry[0] && payload.entry[0].changes && payload.entry[0].changes[0] && payload.entry[0].changes[0].value;
+      const msg = val && val.messages && val.messages[0];
+      if (!msg || !msg.from) return;
+      const from = String(msg.from);
+      const text = (msg.text && msg.text.body) || '';
+      if (!text) { await waSend(from, 'مستقبلش غير الرسايل النصية دلوقتي.'); return; }
+      if (!STORE_ON) { await waSend(from, 'المخزن مش متظبط على السيرفر لسه.'); return; }
+      const wsId = 'wa:' + from;
+      const row = await storeGet(wsId);
+      const ws = row ? row.data : emptyWs(wsId);
+      const out = await agentTurn(ws, text);
+      await storePut(wsId, ws);
+      await waSend(from, out.reply);
+    } catch (e) { /* never fail the webhook */ }
+    return;
   }
   if (req.method !== 'POST') return json(res, 404, { error: 'not_found' });
   if (!codeOk(req)) return json(res, 403, { error: 'bad_code' });
