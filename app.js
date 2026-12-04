@@ -16,7 +16,7 @@ function load() {
   try { const raw = localStorage.getItem(SKEY); if (raw) return JSON.parse(raw); } catch (e) {}
   return null;
 }
-function save() { try { localStorage.setItem(SKEY, JSON.stringify(S)); } catch (e) {} pushStore(); }
+function save() { if (S) S.updatedAt = Date.now(); try { localStorage.setItem(SKEY, JSON.stringify(S)); } catch (e) {} pushStore(); }
 let STORE_ON = null, pushT = null;
 async function storeEnabled() {
   if (STORE_ON !== null) return STORE_ON;
@@ -554,4 +554,14 @@ function render() {
   if (!S.onboarded) renderOnboarding();
 }
 
-render();
+(async function boot() {
+  if (S && S.ws && S.ws.code) {
+    const remote = await loadStore(S.ws.code);
+    if (remote && (remote.updatedAt || 0) >= (S.updatedAt || 0)) {
+      const base = freshState(S.ws.code);
+      S = Object.assign(base, remote, { ws: Object.assign(base.ws, remote.ws || {}, { code: S.ws.code }) });
+      try { localStorage.setItem(SKEY, JSON.stringify(S)); } catch (e) {}
+    }
+  }
+  render();
+})();
