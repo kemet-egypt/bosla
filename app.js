@@ -16,7 +16,33 @@ function load() {
   try { const raw = localStorage.getItem(SKEY); if (raw) return JSON.parse(raw); } catch (e) {}
   return null;
 }
-function save() { try { localStorage.setItem(SKEY, JSON.stringify(S)); } catch (e) {} }
+function save() { try { localStorage.setItem(SKEY, JSON.stringify(S)); } catch (e) {} pushStore(); }
+let STORE_ON = null, pushT = null;
+async function storeEnabled() {
+  if (STORE_ON !== null) return STORE_ON;
+  try { const r = await fetch('/api/store/status'); const j = await r.json(); STORE_ON = !!j.enabled; } catch (e) { STORE_ON = false; }
+  return STORE_ON;
+}
+function pushStore() {
+  if (!S || !S.ws || !S.ws.code) return;
+  clearTimeout(pushT);
+  pushT = setTimeout(async () => {
+    if (!(await storeEnabled())) return;
+    try {
+      await fetch('/api/workspace', { method: 'POST', headers: hdr(), body: JSON.stringify({ id: S.ws.code, workspace: S }) });
+    } catch (e) {}
+  }, 1200);
+}
+async function loadStore(code) {
+  if (!(await storeEnabled())) return null;
+  try {
+    const r = await fetch('/api/workspace?id=' + encodeURIComponent(code), { headers: hdr() });
+    if (!r.ok) return null;
+    const j = await r.json();
+    return j.workspace || null;
+  } catch (e) { return null; }
+}
+function saveAndSync() { save(); pushStore(); }
 function freshState(code) {
   return {
     ws: { code, name: '', business: '', url: '', createdAt: Date.now() },
@@ -85,8 +111,10 @@ function renderLanding() {
       if (r.status === 403) return toast('الكود مش صح. اسأل عن كود دعوة شغال.');
       if (!r.ok) return toast('السيرفر مش متاح دلوقتي، جرّب تاني');
     } catch (err) { return toast('مش قادر أوصل للسيرفر'); }
-    S = freshState(code);
+    const existing = await loadStore(code);
+    S = existing ? Object.assign(freshState(code), existing, { ws: Object.assign(freshState(code).ws, existing.ws || {}, { code: code }) }) : freshState(code);
     save();
+    pushStore();
     render();
   });
 }
